@@ -121,11 +121,19 @@ function compute(docs: Record<string, any>): Alert[] {
   return out;
 }
 
-async function sendTo(subs: any[], payload: (lang: string) => object) {
+async function sendTo(subs: any[], payload: (lang: string) => object, ttl = 6 * 3600, report?: any[]) {
   let sent = 0;
   for (const s of subs) {
-    try { await webpush.sendNotification(s.sub, JSON.stringify(payload(s.lang)), { TTL: 3600 }); sent++; }
-    catch (e: any) { if (e?.statusCode === 404 || e?.statusCode === 410) await sql`delete from public.push_subs where endpoint = ${s.endpoint}`; else console.error("push error", e?.statusCode, e?.body); }
+    try {
+      const r = await webpush.sendNotification(s.sub, JSON.stringify(payload(s.lang)), { TTL: ttl, urgency: "high" });
+      sent++;
+      await sql`update public.push_subs set last_ok = now(), last_status = ${r?.statusCode ?? 201} where endpoint = ${s.endpoint}`;
+      report?.push({ device: s.device, status: r?.statusCode });
+    } catch (e: any) {
+      report?.push({ device: s.device, status: e?.statusCode, body: String(e?.body || e).slice(0, 200) });
+      if (e?.statusCode === 404 || e?.statusCode === 410) await sql`delete from public.push_subs where endpoint = ${s.endpoint}`;
+      else { await sql`update public.push_subs set last_status = ${e?.statusCode ?? 0} where endpoint = ${s.endpoint}`; console.error("push error", e?.statusCode, e?.body); }
+    }
   }
   return sent;
 }
@@ -150,13 +158,20 @@ Deno.serve(async (req) => {
     if (url.searchParams.has("test")) {
       const uid = await userFromAuth(req);
       if (!uid) return json({ error: "unauthorized" }, 401);
-      const subs = await sql`select endpoint, sub, lang from public.push_subs where teacher_id = ${uid}`;
-      const n = await sendTo(subs, (l) => ({ title: TX[l]?.test || TX.ar.test, body: TX[l]?.testB || TX.ar.testB, url: "#alerts", tag: "test" }));
-      return json({ sent: n, subs: subs.length });
+      const subs = await sql`select endpoint, sub, lang, device from public.push_subs where teacher_id = ${uid}`;
+      const report: any[] = [];
+      const n = await sendTo(subs, (l) => ({ title: TX[l]?.test || TX.ar.test, body: TX[l]?.testB || TX.ar.testB, url: "#alerts", tag: "test-" + Date.now() }), 600, report);
+      return json({ sent: n, subs: subs.length, report });
     }
 
     if (req.headers.get("x-cron-key") !== (await cfg("cron_key"))) return json({ error: "forbidden" }, 403);
-    const subs = await sql`select teacher_id, endpoint, sub, lang from public.push_subs`;
+    if (url.searchParams.has("ping")) {
+      const all = await sql`select endpoint, sub, lang, device from public.push_subs`;
+      const report: any[] = [];
+      await sendTo(all, (l) => ({ title: TX[l]?.test || TX.ar.test, body: TX[l]?.testB || TX.ar.testB, url: "#alerts", tag: "ping-" + Date.now() }), 600, report);
+      return json({ report });
+    }
+    const subs = await sql`select teacher_id, endpoint, sub, lang, device from public.push_subs`;
     const byT = new Map<string, any[]>();
     for (const s of subs) byT.set(s.teacher_id, [...(byT.get(s.teacher_id) || []), s]);
     let total = 0;
@@ -167,7 +182,7 @@ Deno.serve(async (req) => {
       for (const a of compute(docs)) {
         const ins = await sql`insert into private.push_sent(teacher_id, alert_id) values (${tid}, ${a.id}) on conflict do nothing returning alert_id`;
         if (!ins.length) continue;
-        total += await sendTo(ts, (l) => ({ title: a.title[l] || a.title.ar, body: a.body[l] || a.body.ar, url: a.url, tag: a.id }));
+        total += await sendTo(ts, (l) => ({ title: a.title[l] || a.title.ar, body: a.body[l] || a.body.ar, url: a.url, tag: a.id }), a.k === "soon" ? 1800 : 6 * 3600);
       }
     }
     await sql`delete from private.push_sent where sent_at < now() - interval '60 days'`;
